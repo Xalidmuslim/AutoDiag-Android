@@ -132,5 +132,24 @@ fun main() {
         } })
         rejects { session.initialize() }; rejects { session.storedCodes() }
     }
+    test("history is bounded and retains actual sample timestamps") {
+        val h = SampleHistory(3)
+        check(h.snapshot().isEmpty())
+        h.append(100,4.0); h.append(200,8.0); h.append(400,6.0); h.append(900,3.0)
+        check(h.snapshot() == listOf(Sample(200,8.0), Sample(400,6.0), Sample(900,3.0)))
+    }
+    test("history rejects invalid and out-of-order values without mutation") {
+        val h = SampleHistory(3)
+        h.append(900,3.0)
+        val before = h.snapshot()
+        rejects { h.append(500,1.0) }; rejects { h.append(1000,Double.NaN) }
+        check(h.snapshot() == before)
+    }
+    test("history reset does not mutate prior snapshots") {
+        val h = SampleHistory(3)
+        h.append(100,4.0)
+        val before = h.snapshot()
+        h.clear(); check(h.snapshot().isEmpty()); check(before == listOf(Sample(100,4.0)))
+    }
     println("$n tests passed")
 }

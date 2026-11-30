@@ -7,6 +7,14 @@ import android.bluetooth.BluetoothSocket
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,11 +47,29 @@ class MainActivity : ComponentActivity() {
     private var status by mutableStateOf("Сопрягите ELM327 в настройках Bluetooth")
     private var devices by mutableStateOf<List<BluetoothDevice>>(emptyList())
     private var values by mutableStateOf<Map<Pid,String>>(emptyMap())
+    private var series by mutableStateOf<Map<Pid,List<Sample>>>(emptyMap())
+    private val histories = mutableMapOf<Pid,SampleHistory>()
+    private var live by mutableStateOf(false)
+    private var lastRead by mutableStateOf("Нет измерений")
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val poll = Runnable { if(live && connected && !busy) readValues() }
+    private fun stopLive() {
+        live=false
+        mainHandler.removeCallbacks(poll)
+    }
+    private fun resetSamples() {
+        histories.clear(); series=emptyMap(); values=emptyMap(); lastRead="Нет измерений"
+    }
+    private fun startLive() {
+        if(!connected || busy || live) return
+        live=true
+        readValues()
+    }
     private var codes by mutableStateOf("Не считаны")
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed -> if(allowed) refresh() else status="Доступ Bluetooth не предоставлен" }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme(colorScheme=darkColorScheme()) { Surface(Modifier.fillMaxSize()) { Screen() } } }
+        setContent { MaterialTheme(colorScheme=darkColorScheme(primary=Color(0xFF80D9BE), background=Color(0xFF101416), surface=Color(0xFF101416), surfaceVariant=Color(0xFF20282B))) { Surface(Modifier.fillMaxSize()) { Screen() } } }
     }
     private fun refresh() {
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
@@ -79,7 +105,7 @@ class MainActivity : ComponentActivity() {
             try { action() } catch(e: Exception) {
                 runCatching { socket?.close() }; socket=null; session=null; pids=emptyList()
                 runOnUiThread {
-                    connected=false; values=emptyMap()
+                    connected=false; stopLive(); resetSamples()
                     val detail=e.message ?: "Ошибка соединения"
                     codes=if(readingCodes) "Не удалось считать ошибки: $detail" else "Не считаны"
                     status=if(readingCodes) "Чтение ошибок не выполнено" else detail
@@ -88,13 +114,16 @@ class MainActivity : ComponentActivity() {
                 val log = trace?.snapshot().orEmpty()
                 val identity = trace?.identity ?: "Не определена"
                 val protocol = trace?.protocol ?: "Не определён"
-                runOnUiThread { traceLines=log; adapterInfo=identity; protocolInfo=protocol; busy=false }
+                runOnUiThread {
+                    traceLines=log; adapterInfo=identity; protocolInfo=protocol; busy=false
+                    if(live && connected) { mainHandler.removeCallbacks(poll); mainHandler.postDelayed(poll,750L) }
+                }
             }
         }
     }
     private fun connect(device: BluetoothDevice) = work {
         trace=null
-        runOnUiThread { status="Подключение…"; values=emptyMap(); codes="Не считаны"; traceLines=emptyList(); adapterInfo="Не определена"; protocolInfo="Не определён" }
+        runOnUiThread { status="Подключение…"; stopLive(); resetSamples(); codes="Не считаны"; traceLines=emptyList(); adapterInfo="Не определена"; protocolInfo="Не определён" }
         val s=device.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"))
         socket=s; timed(s,15) { s.connect() }
         val logged=TraceExchange(Exchange { request(s,it) }); trace=logged
@@ -104,10 +133,21 @@ class MainActivity : ComponentActivity() {
     }
     private fun readValues() = work {
         val current=checkNotNull(session)
-        runOnUiThread { values=emptyMap(); status="Чтение параметров…" }
-        val snapshot=linkedMapOf<Pid,String>()
-        for (pid in pids) { snapshot[pid]="%.1f %s".format(current.read(pid),pid.unit) }
-        runOnUiThread { values=snapshot; status="Снимок параметров получен" }
+        runOnUiThread { status="Чтение параметров…" }
+        val snapshot=linkedMapOf<Pid,Sample>()
+        for (pid in pids) {
+            val value=current.read(pid)
+            snapshot[pid]=Sample(SystemClock.elapsedRealtime(),value)
+        }
+        runOnUiThread {
+            for ((pid,sample) in snapshot) {
+                histories.getOrPut(pid) { SampleHistory() }.append(sample.millis,sample.value)
+            }
+            series=histories.mapValues { it.value.snapshot() }
+            values=snapshot.mapValues { (pid,sample) -> "%.1f %s".format(sample.value,pid.unit) }
+            lastRead=java.text.DateFormat.getTimeInstance().format(java.util.Date())
+            status=if(live) "Мониторинг • цикл завершён" else "Снимок параметров получен"
+        }
     }
     private fun readCodes() = work(readingCodes=true) {
         runOnUiThread { codes="Запрашиваем сохранённые коды (03)…"; status="Чтение ошибок…" }
@@ -119,21 +159,23 @@ class MainActivity : ComponentActivity() {
     }
     private fun disconnect() = work {
         runCatching { socket?.close() }; socket=null; session=null; pids=emptyList()
-        runOnUiThread { connected=false; values=emptyMap(); codes="Не считаны"; status="Отключено" }
+        runOnUiThread { connected=false; stopLive(); resetSamples(); codes="Не считаны"; status="Отключено" }
     }
-    override fun onDestroy() { runCatching { socket?.close() }; worker.shutdownNow(); watchdog.shutdownNow(); super.onDestroy() }
+    override fun onStop() { stopLive(); super.onStop() }
+    override fun onDestroy() { stopLive(); runCatching { socket?.close() }; worker.shutdownNow(); watchdog.shutdownNow(); super.onDestroy() }
     @Composable private fun Screen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("AutoDiag",style=MaterialTheme.typography.headlineLarge)
-            Text("OBD-II • прототип 0.1.4 • только чтение",style=MaterialTheme.typography.labelLarge)
+            Text("OBD-II • прототип 0.2.0 • только чтение",style=MaterialTheme.typography.labelLarge)
             Text(status)
             if(!connected) {
                 Button(onClick={refresh()},enabled=!busy) { Text("Сопряжённые устройства") }
                 devices.forEach { device -> OutlinedButton(onClick={connect(device)},enabled=!busy,modifier=Modifier.fillMaxWidth()) { Text(device.name ?: device.address) } }
             } else {
-                Button(onClick={readValues()},enabled=!busy,modifier=Modifier.fillMaxWidth()) { Text("Считать параметры") }
-                OutlinedButton(onClick={readCodes()},enabled=!busy,modifier=Modifier.fillMaxWidth()) { Text("Считать ошибки") }
-                TextButton(onClick={disconnect()},enabled=!busy) { Text("Отключить") }
+                Button(onClick={if(live) stopLive() else startLive()},enabled=live || !busy,modifier=Modifier.fillMaxWidth()) { Text(if(live) "Остановить мониторинг" else "Запустить мониторинг") }
+                OutlinedButton(onClick={readValues()},enabled=!busy && !live,modifier=Modifier.fillMaxWidth()) { Text("Считать параметры") }
+                OutlinedButton(onClick={readCodes()},enabled=!busy && !live,modifier=Modifier.fillMaxWidth()) { Text("Считать ошибки") }
+                TextButton(onClick={disconnect()},enabled=!busy && !live) { Text("Отключить") }
             }
             if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Card(Modifier.fillMaxWidth()) {
@@ -143,15 +185,50 @@ class MainActivity : ComponentActivity() {
                     Text("Только Mode 03; отсутствие кодов не гарантирует исправность автомобиля.",style=MaterialTheme.typography.bodySmall)
                 }
             }
+            Text("Параметры",style=MaterialTheme.typography.titleLarge)
+            Text("Последний замер: $lastRead",style=MaterialTheme.typography.bodySmall)
+            if(values.isEmpty()) Text("Нет данных")
+            values.entries.toList().chunked(2).forEach { pair ->
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    pair.forEach { (pid,value) ->
+                        Card(Modifier.weight(1f),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceVariant)) {
+                            Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                                Text(pid.label,style=MaterialTheme.typography.labelLarge)
+                                Text(value,style=MaterialTheme.typography.titleLarge)
+                                val points=series[pid].orEmpty()
+                                if(points.size>1) Sparkline(points)
+                                Text(if(points.size>1) "Замеров: ${points.size}" else "Один замер",style=MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    if(pair.size==1) Spacer(Modifier.weight(1f))
+                }
+            }
             Text("Адаптер",style=MaterialTheme.typography.titleLarge)
             Text("Заявленная версия: $adapterInfo")
             Text("Код протокола: $protocolInfo")
-            Text("Журнал последней сессии",style=MaterialTheme.typography.titleMedium)
-            SelectionContainer { Text(if(traceLines.isEmpty()) "Нет обмена" else traceLines.joinToString("\n"),style=MaterialTheme.typography.bodySmall) }
-            Text("Параметры",style=MaterialTheme.typography.titleLarge)
-            if(values.isEmpty()) Text("Нет данных")
-            values.forEach { (pid,value) -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Text(pid.label); Text(value,style=MaterialTheme.typography.headlineSmall) } } }
+            var showLog by remember { mutableStateOf(false) }
+            TextButton(onClick={showLog=!showLog}) { Text(if(showLog) "Скрыть журнал" else "Показать журнал обмена") }
+            if(showLog) SelectionContainer { Text(if(traceLines.isEmpty()) "Нет обмена" else traceLines.joinToString("\n"),style=MaterialTheme.typography.bodySmall) }
+
             Text("Проверяйте на стоящем автомобиле. Нет данных не означает отсутствие неисправностей.",style=MaterialTheme.typography.bodySmall)
+        }
+    }
+    @Composable private fun Sparkline(points: List<Sample>) {
+        val color=MaterialTheme.colorScheme.primary
+        Canvas(Modifier.fillMaxWidth().height(42.dp)) {
+            val min=points.minOf { it.value }
+            val max=points.maxOf { it.value }
+            val t0=points.first().millis
+            val span=(points.last().millis-t0).coerceAtLeast(1)
+            val path=Path()
+            points.forEachIndexed { index,sample ->
+                val x=(sample.millis-t0).toFloat()/span.toFloat()*size.width
+                val y=if(max==min) size.height/2 else size.height*(1f-((sample.value-min)/(max-min)).toFloat())
+                if(index==0) path.moveTo(x,y) else path.lineTo(x,y)
+                if(index==points.lastIndex) drawCircle(color,2.dp.toPx(),Offset(x,y))
+            }
+            drawPath(path,color,style=Stroke(width=2.dp.toPx()))
         }
     }
 }
