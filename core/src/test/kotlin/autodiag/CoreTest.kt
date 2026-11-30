@@ -84,5 +84,53 @@ fun main() {
         } })
         check(session.initialize() == setOf(5,12,13)); check("ATTP6" !in commands)
     }
+    test("Polo A4 observed response initializes KWP and reads RPM and codes") {
+        val commands = mutableListOf<String>()
+        val session = Session(Exchange { cmd -> commands += cmd; when(cmd) {
+            "ATZ" -> "ATZ\rELM327 v1.5>"
+            "0100" -> "SEARCHING...\r41 00 BE 3E B8 11\r>"
+            "ATDPN" -> "A4>"
+            "0120" -> "41 20 00 00 00 01>"
+            "0140" -> "41 40 40 00 00 00>"
+            "010C" -> "41 0C 0D 48>"
+            "03" -> "43 01 33 02 44 00 00>"
+            else -> "OK>"
+        } })
+        check(session.initialize().containsAll(setOf(5,12,13,66)))
+        check(session.read(Pid.RPM) == 850.0)
+        check(session.storedCodes() == listOf("P0133", "P0244"))
+        check("ATTP6" !in commands && "04" !in commands)
+    }
+    test("KWP fast init reads no stored codes from explicit zero pairs") {
+        val session = Session(Exchange { cmd -> when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> "41 00 08 18 00 00>"
+            "ATDPN" -> "5>"
+            "03" -> "43 00 00 00 00 00 00>"
+            else -> "OK>"
+        } })
+        session.initialize(); check(session.storedCodes().isEmpty())
+    }
+    test("KWP rejects CAN layout, NO DATA and truncated codes") {
+        for (reply in listOf("43 01 01 33>", "NO DATA>", "43 01>", "43>", "43 00 00 01 33>")) {
+            val session = Session(Exchange { cmd -> when(cmd) {
+                "ATZ" -> "ELM327 v1.5>"
+                "0100" -> "41 00 08 18 00 00>"
+                "ATDPN" -> "4>"
+                "03" -> reply
+                else -> "OK>"
+            } })
+            session.initialize(); rejects { session.storedCodes() }
+        }
+    }
+    test("incomplete protocol identification cannot enable diagnostics") {
+        val session = Session(Exchange { cmd -> when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> "41 00 08 18 00 00>"
+            "ATDPN" -> "A4"
+            else -> "OK>"
+        } })
+        rejects { session.initialize() }; rejects { session.storedCodes() }
+    }
     println("$n tests passed")
 }

@@ -36,6 +36,17 @@ object Obd {
         require(bytes.size == 4) { "Неверная длина маски PID" }
         return (0 until 32).filter { bytes[it/8] and (128 shr (it%8)) != 0 }.map { base+it+1 }.toSet()
     }
+    // ISO 14230-4 KWP, ELM headers off, single logical line only.
+    fun kwpCodes(raw: String): List<String> {
+        val bytes = payload(raw,"03","43").drop(1)
+        require(bytes.size in setOf(2,4,6)) { "Неверная длина KWP DTC" }
+        val pairs = bytes.chunked(2)
+        val padding = pairs.indexOfFirst { it[0] == 0 && it[1] == 0 }
+        require(padding < 0 || pairs.drop(padding).all { it[0] == 0 && it[1] == 0 }) { "Неверное заполнение KWP DTC" }
+        return pairs.take(if (padding < 0) pairs.size else padding).map { (a,b) ->
+            "%c%d%X%02X".format("PCBU"[a shr 6], (a shr 4) and 3, a and 15, b)
+        }
+    }
     // ISO 15765 CAN, ELM headers off, single logical line only.
     fun codes(raw: String): List<String> {
         val bytes = payload(raw,"03","43").drop(1)
@@ -50,9 +61,10 @@ object Obd {
 }
 class Session(private val exchange: Exchange) {
     private var ready = false
+    private var kwp = false
     private var supported = emptySet<Int>()
     @Synchronized fun initialize(): Set<Int> {
-        ready = false; supported = emptySet()
+        ready = false; kwp = false; supported = emptySet()
         val reset = exchange.request("ATZ")
         require(reset.trimEnd().endsWith('>') && reset.contains("ELM",ignoreCase=true)) { "Адаптер не распознан" }
         for (command in listOf("ATE0","ATL0","ATS1","ATH0","ATCAF1","ATSP0")) {
@@ -70,8 +82,11 @@ class Session(private val exchange: Exchange) {
             require(!noConnection(reply)) { "Нет связи с ЭБУ: автопоиск и CAN 6 не дали ответа" }
         }
         val first = Obd.supported(reply,0)
-        val proto = exchange.request("ATDPN").trim().removeSuffix(">").trim().uppercase()
-        require(proto in setOf("6","7","8","9","A6","A7","A8","A9")) { "В прототипе поддерживается только ISO 15765 CAN" }
+        val protoRaw = exchange.request("ATDPN").trim()
+        require(protoRaw.endsWith('>')) { "Неполный ответ протокола" }
+        val proto = protoRaw.dropLast(1).trim().uppercase()
+        require(proto in setOf("4","5","6","7","8","9","A4","A5","A6","A7","A8","A9")) { "Поддерживаются только ISO 14230 KWP и ISO 15765 CAN" }
+        kwp = proto in setOf("4","5","A4","A5")
         val all = first.toMutableSet()
         if (32 in all) all += Obd.supported(exchange.request("0120"),32)
         if (64 in all) all += Obd.supported(exchange.request("0140"),64)
@@ -84,6 +99,7 @@ class Session(private val exchange: Exchange) {
     }
     @Synchronized fun storedCodes(): List<String> {
         check(ready) { "Нет соединения с ЭБУ" }
-        return Obd.codes(exchange.request("03"))
+        val raw = exchange.request("03")
+        return if (kwp) Obd.kwpCodes(raw) else Obd.codes(raw)
     }
 }

@@ -95,7 +95,7 @@ class MainActivity : ComponentActivity() {
         val logged=TraceExchange(Exchange { request(s,it) }); trace=logged
         val current=Session(logged); val supported=current.initialize()
         pids=Pid.entries.filter { it.id in supported }; session=current
-        runOnUiThread { connected=true; status="ЭБУ CAN подключён • ${pids.size} параметров" }
+        runOnUiThread { connected=true; status="ЭБУ подключён • ${pids.size} параметров" }
     }
     private fun readValues() = work {
         val current=checkNotNull(session)
@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Screen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("AutoDiag",style=MaterialTheme.typography.headlineLarge)
-            Text("OBD-II • прототип 0.1.2 • только чтение",style=MaterialTheme.typography.labelLarge)
+            Text("OBD-II • прототип 0.1.3 • только чтение",style=MaterialTheme.typography.labelLarge)
             Text(status)
             if(!connected) {
                 Button(onClick={refresh()},enabled=!busy) { Text("Сопряжённые устройства") }
