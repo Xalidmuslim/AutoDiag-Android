@@ -43,5 +43,46 @@ fun main() {
         val trace = TraceExchange(Exchange { "ELM327 v1.5" }); trace.request("ATZ"); check(trace.identity == null)
         val bad = TraceExchange(Exchange { "NO ELM327 v1.5>" }); bad.request("ATZ"); check(bad.identity == null)
     }
+    test("Polo log: automatic search fails, fixed CAN succeeds") {
+        val commands = mutableListOf<String>()
+        var attempts = 0
+        val session = Session(Exchange { cmd -> commands += cmd; when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> if (++attempts == 1) "SEARCHING...\rUNABLE TO CONNECT\r>" else "41 00 08 18 00 00>"
+            "ATDPN" -> "6>"
+            else -> "OK>"
+        } })
+        check(session.initialize() == setOf(5,12,13))
+        check(commands.takeLast(4) == listOf("0100","ATTP6","0100","ATDPN"))
+    }
+    test("CAN fallback fails once and does not enable reading") {
+        var attempts = 0
+        val session = Session(Exchange { cmd -> when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> { attempts++; "UNABLE TO CONNECT>" }
+            else -> "OK>"
+        } })
+        rejects { session.initialize() }; check(attempts == 2)
+        rejects { session.read(Pid.COOLANT) }
+    }
+    test("invalid or ambiguous reply does not trigger protocol fallback") {
+        val commands = mutableListOf<String>()
+        val session = Session(Exchange { cmd -> commands += cmd; when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> "41 00 08 18 00 00\r41 00 00 00 00 00>"
+            else -> "OK>"
+        } })
+        rejects { session.initialize() }; check("ATTP6" !in commands)
+    }
+    test("automatic CAN success does not trigger fallback") {
+        val commands = mutableListOf<String>()
+        val session = Session(Exchange { cmd -> commands += cmd; when(cmd) {
+            "ATZ" -> "ELM327 v1.5>"
+            "0100" -> "41 00 08 18 00 00>"
+            "ATDPN" -> "A6>"
+            else -> "OK>"
+        } })
+        check(session.initialize() == setOf(5,12,13)); check("ATTP6" !in commands)
+    }
     println("$n tests passed")
 }

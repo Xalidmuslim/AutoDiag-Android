@@ -59,7 +59,17 @@ class Session(private val exchange: Exchange) {
             val response = exchange.request(command)
             require(response.trimEnd().endsWith('>') && response.replace(">", "").lineSequence().any { it.trim().equals("OK",true) }) { "Команда $command отклонена" }
         }
-        val first = Obd.supported(exchange.request("0100"),0)
+        fun noConnection(raw: String): Boolean = raw.trimEnd().endsWith('>') &&
+            raw.trimEnd().dropLast(1).lineSequence().map { it.trim().uppercase() }
+                .filter { it.isNotEmpty() && it != "0100" && it != "SEARCHING..." }.toList() == listOf("UNABLE TO CONNECT")
+        var reply = exchange.request("0100")
+        if (noConnection(reply)) {
+            val response = exchange.request("ATTP6")
+            require(response.trimEnd().endsWith('>') && response.replace(">", "").lineSequence().any { it.trim().equals("OK",true) }) { "Адаптер отклонил пробный выбор CAN 6" }
+            reply = exchange.request("0100")
+            require(!noConnection(reply)) { "Нет связи с ЭБУ: автопоиск и CAN 6 не дали ответа" }
+        }
+        val first = Obd.supported(reply,0)
         val proto = exchange.request("ATDPN").trim().removeSuffix(">").trim().uppercase()
         require(proto in setOf("6","7","8","9","A6","A7","A8","A9")) { "В прототипе поддерживается только ISO 15765 CAN" }
         val all = first.toMutableSet()

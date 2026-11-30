@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Screen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("AutoDiag",style=MaterialTheme.typography.headlineLarge)
-            Text("OBD-II • прототип 0.1.1 • только чтение",style=MaterialTheme.typography.labelLarge)
+            Text("OBD-II • прототип 0.1.2 • только чтение",style=MaterialTheme.typography.labelLarge)
             Text(status)
             if(!connected) {
                 Button(onClick={refresh()},enabled=!busy) { Text("Сопряжённые устройства") }
