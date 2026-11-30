@@ -72,13 +72,18 @@ class MainActivity : ComponentActivity() {
         }
         return result.toString()
     }
-    private fun work(action: () -> Unit) {
+    private fun work(readingCodes: Boolean = false, action: () -> Unit) {
         if(busy) return
         busy=true
         worker.execute {
             try { action() } catch(e: Exception) {
                 runCatching { socket?.close() }; socket=null; session=null; pids=emptyList()
-                runOnUiThread { connected=false; values=emptyMap(); codes="Не считаны"; status=e.message ?: "Ошибка соединения" }
+                runOnUiThread {
+                    connected=false; values=emptyMap()
+                    val detail=e.message ?: "Ошибка соединения"
+                    codes=if(readingCodes) "Не удалось считать ошибки: $detail" else "Не считаны"
+                    status=if(readingCodes) "Чтение ошибок не выполнено" else detail
+                }
             } finally {
                 val log = trace?.snapshot().orEmpty()
                 val identity = trace?.identity ?: "Не определена"
@@ -104,10 +109,13 @@ class MainActivity : ComponentActivity() {
         for (pid in pids) { snapshot[pid]="%.1f %s".format(current.read(pid),pid.unit) }
         runOnUiThread { values=snapshot; status="Снимок параметров получен" }
     }
-    private fun readCodes() = work {
-        runOnUiThread { codes="Чтение…" }
+    private fun readCodes() = work(readingCodes=true) {
+        runOnUiThread { codes="Запрашиваем сохранённые коды (03)…"; status="Чтение ошибок…" }
         val found=checkNotNull(session).storedCodes()
-        runOnUiThread { codes=if(found.isEmpty()) "Сохранённых кодов нет в полученном ответе" else found.joinToString("\n") }
+        runOnUiThread {
+            codes=if(found.isEmpty()) "Сохранённых кодов OBD-II в ответе ЭБУ нет" else "Получено кодов: ${found.size}\n"+found.joinToString("\n")
+            status="Чтение ошибок завершено"
+        }
     }
     private fun disconnect() = work {
         runCatching { socket?.close() }; socket=null; session=null; pids=emptyList()
@@ -117,7 +125,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Screen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("AutoDiag",style=MaterialTheme.typography.headlineLarge)
-            Text("OBD-II • прототип 0.1.3 • только чтение",style=MaterialTheme.typography.labelLarge)
+            Text("OBD-II • прототип 0.1.4 • только чтение",style=MaterialTheme.typography.labelLarge)
             Text(status)
             if(!connected) {
                 Button(onClick={refresh()},enabled=!busy) { Text("Сопряжённые устройства") }
@@ -128,6 +136,13 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick={disconnect()},enabled=!busy) { Text("Отключить") }
             }
             if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Text("Сохранённые ошибки OBD-II",style=MaterialTheme.typography.titleLarge)
+                    SelectionContainer { Text(codes) }
+                    Text("Только Mode 03; отсутствие кодов не гарантирует исправность автомобиля.",style=MaterialTheme.typography.bodySmall)
+                }
+            }
             Text("Адаптер",style=MaterialTheme.typography.titleLarge)
             Text("Заявленная версия: $adapterInfo")
             Text("Код протокола: $protocolInfo")
@@ -136,7 +151,6 @@ class MainActivity : ComponentActivity() {
             Text("Параметры",style=MaterialTheme.typography.titleLarge)
             if(values.isEmpty()) Text("Нет данных")
             values.forEach { (pid,value) -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Text(pid.label); Text(value,style=MaterialTheme.typography.headlineSmall) } } }
-            Text("Сохранённые ошибки",style=MaterialTheme.typography.titleLarge); Text(codes)
             Text("Проверяйте на стоящем автомобиле. Нет данных не означает отсутствие неисправностей.",style=MaterialTheme.typography.bodySmall)
         }
     }
