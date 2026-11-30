@@ -151,5 +151,36 @@ fun main() {
         val before = h.snapshot()
         h.clear(); check(h.snapshot().isEmpty()); check(before == listOf(Sample(100,4.0)))
     }
+    test("live publication per response, timestamps and wrap-around") {
+        val events = mutableListOf<String>()
+        val reader=LiveReader(listOf("RPM","COOLANT"))
+        var now=100L
+        fun step()=reader.step({ key -> events += "read:$key"; now+=50; 42.0 }, { now }) { key, sample ->
+            check(sample == Sample(now,42.0)); events += "publish:$key"
+        }
+        step(); check(events == listOf("read:RPM","publish:RPM"))
+        step(); step()
+        check(events == listOf("read:RPM","publish:RPM","read:COOLANT","publish:COOLANT","read:RPM","publish:RPM"))
+    }
+    test("failed live request never publishes and cursor stays put") {
+        val reader=LiveReader(listOf("RPM","COOLANT"))
+        reader.step({1.0},{100L}) { _,_-> }
+        var published=false
+        rejects { reader.step({ throw IllegalStateException("timeout") }, {200L}) { _,_->published=true } }
+        check(!published)
+        reader.step({2.0},{300L}) { key,sample -> check(key=="COOLANT" && sample==Sample(300L,2.0)) }
+    }
+    test("live single PID and empty configuration") {
+        val reader=LiveReader(listOf("RPM","RPM"))
+        val keys=mutableListOf<String>()
+        repeat(3){reader.step({1.0},{100L}){key,_->keys+=key}}
+        check(keys==listOf("RPM","RPM","RPM"))
+        rejects { LiveReader(emptyList<String>()) }
+    }
+    test("live rate based on real timestamps, not configured delay") {
+        check(sampleRateHz(listOf(Sample(100,0.0),Sample(600,1.0)))==2.0)
+        check(sampleRateHz(listOf(Sample(100,0.0)))==null)
+        check(sampleRateHz(listOf(Sample(100,0.0),Sample(100,0.0)))==null)
+    }
     println("$n tests passed")
 }
