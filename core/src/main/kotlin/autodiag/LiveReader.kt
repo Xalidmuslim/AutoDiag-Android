@@ -1,8 +1,8 @@
 package autodiag
 
 /** One sequential request per step, with publication before another request. */
-class LiveReader<T>(keys: List<T>) {
-    private val keys=keys.distinct()
+class LiveReader<T>(keys: List<T>, allowRepeats: Boolean = false) {
+    private val keys=if(allowRepeats) keys.toList() else keys.distinct()
     private var cursor=0
     init { require(this.keys.isNotEmpty()) }
     fun step(read: (T)->Double, now: ()->Long, publish: (T,Sample)->Unit) {

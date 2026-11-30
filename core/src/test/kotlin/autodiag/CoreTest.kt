@@ -182,5 +182,25 @@ fun main() {
         check(sampleRateHz(listOf(Sample(100,0.0)))==null)
         check(sampleRateHz(listOf(Sample(100,0.0),Sample(100,0.0)))==null)
     }
+    test("priority plan interleaves fast sensors and covers all supported PIDs") {
+        val all=listOf(Pid.COOLANT,Pid.RPM,Pid.THROTTLE,Pid.MAP,Pid.INTAKE,Pid.SHORT_TRIM,Pid.LONG_TRIM,Pid.SPEED)
+        val plan=pollingPlan(all,PollMode.PRIORITY,null)
+        check(plan.toSet()==all.toSet()); check(plan.count{it==Pid.RPM}==10); check(plan.count{it==Pid.COOLANT}==1)
+        val emitted=mutableListOf<Pid>()
+        val reader=LiveReader(plan,allowRepeats=true)
+        repeat(plan.size){reader.step({1.0},{100L}) { pid,_->emitted+=pid }}
+        check(emitted==plan)
+    }
+    test("all and single modes select only supported sensors") {
+        val all=listOf(Pid.COOLANT,Pid.RPM)
+        check(pollingPlan(all,PollMode.ALL,null)==all)
+        check(pollingPlan(all,PollMode.SINGLE,Pid.RPM)==listOf(Pid.RPM))
+        rejects { pollingPlan(all,PollMode.SINGLE,Pid.MAF) }
+        rejects { pollingPlan(emptyList(),PollMode.ALL,null) }
+    }
+    test("priority falls back gracefully with only slow or partial fast sensors") {
+        check(pollingPlan(listOf(Pid.COOLANT),PollMode.PRIORITY,null)==listOf(Pid.COOLANT))
+        check(pollingPlan(listOf(Pid.RPM,Pid.COOLANT),PollMode.PRIORITY,null)==listOf(Pid.RPM,Pid.RPM,Pid.COOLANT))
+    }
     println("$n tests passed")
 }

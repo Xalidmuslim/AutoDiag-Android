@@ -44,6 +44,10 @@ class MainActivity : ComponentActivity() {
     private var pids: List<Pid> = emptyList() // worker thread only
     private var liveReader: LiveReader<Pid>? = null // worker thread only
     private var canMonitor by mutableStateOf(false)
+    private var availablePids by mutableStateOf<List<Pid>>(emptyList())
+    private var pollMode by mutableStateOf(PollMode.PRIORITY)
+    private var selectedPid by mutableStateOf<Pid?>(null)
+    private var responseMs by mutableStateOf<Map<Pid,Long>>(emptyMap())
     private var busy by mutableStateOf(false)
     private var connected by mutableStateOf(false)
     private var status by mutableStateOf("Сопрягите ELM327 в настройках Bluetooth")
@@ -61,13 +65,15 @@ class MainActivity : ComponentActivity() {
         mainHandler.removeCallbacks(poll)
     }
     private fun resetSamples() {
-        histories.clear(); series=emptyMap(); values=emptyMap(); lastRead="Нет измерений"
+        histories.clear(); series=emptyMap(); values=emptyMap(); responseMs=emptyMap(); lastRead="Нет измерений"
     }
     private fun startLive() {
         if(!connected || busy || live || !canMonitor) return
+        val plan=pollingPlan(availablePids,pollMode,selectedPid)
+        resetSamples()
         live=true
         status="Потоковый мониторинг"
-        readLiveSample()
+        readLiveSample(plan)
     }
     private var codes by mutableStateOf("Не считаны")
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed -> if(allowed) refresh() else status="Доступ Bluetooth не предоставлен" }
@@ -109,7 +115,7 @@ class MainActivity : ComponentActivity() {
             try { action() } catch(e: Exception) {
                 runCatching { socket?.close() }; socket=null; session=null; pids=emptyList(); liveReader=null
                 runOnUiThread {
-                    connected=false; canMonitor=false; stopLive(); resetSamples()
+                    connected=false; canMonitor=false; availablePids=emptyList(); selectedPid=null; stopLive(); resetSamples()
                     val detail=e.message ?: "Ошибка соединения"
                     codes=if(readingCodes) "Не удалось считать ошибки: $detail" else "Не считаны"
                     status=if(readingCodes) "Чтение ошибок не выполнено" else detail
@@ -120,7 +126,7 @@ class MainActivity : ComponentActivity() {
                 val protocol = trace?.protocol ?: "Не определён"
                 runOnUiThread {
                     traceLines=log; adapterInfo=identity; protocolInfo=protocol; busy=false
-                    if(live && connected) { mainHandler.removeCallbacks(poll); mainHandler.postDelayed(poll,50L) }
+                    if(live && connected) { mainHandler.removeCallbacks(poll); mainHandler.postDelayed(poll,if(pollMode==PollMode.ALL) 50L else 10L) }
                 }
             }
         }
@@ -134,7 +140,12 @@ class MainActivity : ComponentActivity() {
         val current=Session(logged); val supported=current.initialize()
         pids=Pid.entries.filter { it.id in supported }; session=current
         liveReader=if(pids.isEmpty()) null else LiveReader(pids)
-        runOnUiThread { connected=true; canMonitor=pids.isNotEmpty(); status="ЭБУ подключён • ${pids.size} параметров" }
+        val confirmed=pids.toList()
+        runOnUiThread {
+            connected=true; canMonitor=confirmed.isNotEmpty(); availablePids=confirmed
+            selectedPid=Pid.RPM.takeIf { it in confirmed } ?: confirmed.firstOrNull()
+            status="ЭБУ подключён • ${confirmed.size} параметров"
+        }
     }
     private fun readValues() = work {
         val current=checkNotNull(session)
@@ -154,12 +165,15 @@ class MainActivity : ComponentActivity() {
             status=if(live) "Мониторинг • цикл завершён" else "Снимок параметров получен"
         }
     }
-    private fun readLiveSample() = work {
+    private fun readLiveSample(plan: List<Pid>? = null) = work {
         val current=checkNotNull(session)
+        if(plan!=null) liveReader=LiveReader(plan,allowRepeats=true)
+        val started=SystemClock.elapsedRealtime()
         checkNotNull(liveReader).step({ pid -> current.read(pid) }, { SystemClock.elapsedRealtime() }) { pid,sample ->
             runOnUiThread {
                 histories.getOrPut(pid) { SampleHistory() }.append(sample.millis,sample.value)
                 series=series+(pid to histories.getValue(pid).snapshot())
+                responseMs=responseMs+(pid to (sample.millis-started).coerceAtLeast(0L))
                 values=values+(pid to "%.1f %s".format(sample.value,pid.unit))
                 lastRead=java.text.DateFormat.getTimeInstance().format(java.util.Date())
                 status=if(live) "Потоковый мониторинг" else "Мониторинг остановлен"
@@ -176,19 +190,20 @@ class MainActivity : ComponentActivity() {
     }
     private fun disconnect() = work {
         runCatching { socket?.close() }; socket=null; session=null; pids=emptyList(); liveReader=null
-        runOnUiThread { connected=false; canMonitor=false; stopLive(); resetSamples(); codes="Не считаны"; status="Отключено" }
+        runOnUiThread { connected=false; canMonitor=false; availablePids=emptyList(); selectedPid=null; stopLive(); resetSamples(); codes="Не считаны"; status="Отключено" }
     }
     override fun onStop() { stopLive(); super.onStop() }
     override fun onDestroy() { stopLive(); runCatching { socket?.close() }; worker.shutdownNow(); watchdog.shutdownNow(); super.onDestroy() }
     @Composable private fun Screen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text("AutoDiag",style=MaterialTheme.typography.headlineLarge)
-            Text("OBD-II • прототип 0.2.1 • только чтение",style=MaterialTheme.typography.labelLarge)
+            Text("OBD-II • прототип 0.2.2 • только чтение",style=MaterialTheme.typography.labelLarge)
             Text(status)
             if(!connected) {
                 Button(onClick={refresh()},enabled=!busy) { Text("Сопряжённые устройства") }
                 devices.forEach { device -> OutlinedButton(onClick={connect(device)},enabled=!busy,modifier=Modifier.fillMaxWidth()) { Text(device.name ?: device.address) } }
             } else {
+                if(canMonitor) PollControls()
                 Button(onClick={if(live) stopLive() else startLive()},enabled=live || (!busy && canMonitor),modifier=Modifier.fillMaxWidth()) { Text(if(live) "Остановить мониторинг" else "Запустить мониторинг") }
                 OutlinedButton(onClick={readValues()},enabled=!busy && !live,modifier=Modifier.fillMaxWidth()) { Text("Считать параметры") }
                 OutlinedButton(onClick={readCodes()},enabled=!busy && !live,modifier=Modifier.fillMaxWidth()) { Text("Считать ошибки") }
@@ -216,6 +231,7 @@ class MainActivity : ComponentActivity() {
                                 if(points.size>1) Sparkline(points)
                                 val rate=if(live) sampleRateHz(points) else null
                                 Text(if(rate!=null) "%.1f Гц • %d замеров".format(rate,points.size) else if(points.size>1) "Замеров: ${points.size}" else "Один замер",style=MaterialTheme.typography.bodySmall)
+                                responseMs[pid]?.let { Text("Ответ: $it мс",style=MaterialTheme.typography.bodySmall) }
                             }
                         }
                     }
@@ -231,6 +247,32 @@ class MainActivity : ComponentActivity() {
 
             Text("Проверяйте на стоящем автомобиле. Нет данных не означает отсутствие неисправностей.",style=MaterialTheme.typography.bodySmall)
         }
+    }
+    @Composable private fun PollControls() {
+        Text("Режим опроса",style=MaterialTheme.typography.labelLarge)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            listOf(PollMode.PRIORITY to "Быстрый",PollMode.ALL to "Все",PollMode.SINGLE to "Один").forEach { (mode,label) ->
+                FilterChip(selected=pollMode==mode,onClick={pollMode=mode},enabled=!live && !busy,label={Text(label)})
+            }
+        }
+        if(pollMode==PollMode.SINGLE) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                OutlinedButton(onClick={expanded=true},enabled=!live && !busy) {
+                    Text(selectedPid?.label ?: "Выбрать датчик")
+                }
+                DropdownMenu(expanded=expanded,onDismissRequest={expanded=false}) {
+                    availablePids.forEach { pid ->
+                        DropdownMenuItem(text={Text(pid.label)},onClick={selectedPid=pid; expanded=false})
+                    }
+                }
+            }
+        }
+        Text(when(pollMode) {
+            PollMode.PRIORITY -> "Обороты, дроссель и давление чаще; остальные реже."
+            PollMode.ALL -> "Все поддерживаемые параметры по очереди."
+            PollMode.SINGLE -> "Только выбранный датчик на максимальной доступной частоте."
+        },style=MaterialTheme.typography.bodySmall)
     }
     @Composable private fun Sparkline(points: List<Sample>) {
         val color=MaterialTheme.colorScheme.primary
